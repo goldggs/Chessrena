@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod analysis;
 mod api;
+mod sounds;
 mod tunnel;
 
 use chess::{Board, Color, File, Piece, Rank, Square};
@@ -725,8 +727,19 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchTab {
+    Setup,
+    Chat,
+    Overview,
+}
+
 struct ChessrenaApp {
     store: Store,
+    analysis: analysis::AnalysisController,
+    active_tab: MatchTab,
+    sound_enabled: bool,
+    sound_seen: Option<(i64, usize)>,
     invites: HashMap<i64, (String, String)>,
     selected: Option<i64>,
     rename_target: Option<(i64, String)>,
@@ -750,6 +763,10 @@ impl ChessrenaApp {
         api::spawn(path)?;
         Ok(Self {
             store,
+            analysis: analysis::AnalysisController::new(),
+            active_tab: MatchTab::Setup,
+            sound_enabled: true,
+            sound_seen: None,
             invites: HashMap::new(),
             selected: None,
             rename_target: None,
@@ -782,80 +799,81 @@ impl ChessrenaApp {
             .ok()
             .and_then(|game| game.history().last().cloned())
             .and_then(|played| chess::ChessMove::from_str(&played.uci).ok());
+        let coordinate_margin = if coordinates { 18.0 } else { 0.0 };
         let square_size = size / 8.0;
-        egui::Grid::new(ui.next_auto_id())
-            .spacing(egui::vec2(0.0, 0.0))
-            .show(ui, |ui| {
-                for r in 0..8 {
-                    if coordinates {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(16.0, square_size),
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new((8 - r).to_string())
-                                        .size(10.0)
-                                        .color(egui::Color32::from_rgb(156, 169, 151)),
-                                );
-                            },
-                        );
-                    }
-                    for f in 0..8 {
-                        let square =
-                            Square::make_square(Rank::from_index(7 - r), File::from_index(f));
-                        let light = (r + f) % 2 == 0;
-                        let highlighted = last_move
-                            .is_some_and(|m| m.get_source() == square || m.get_dest() == square);
-                        let color = match (light, highlighted) {
-                            (true, false) => egui::Color32::from_rgb(238, 238, 210),
-                            (false, false) => egui::Color32::from_rgb(118, 150, 86),
-                            (true, true) => egui::Color32::from_rgb(246, 246, 105),
-                            (false, true) => egui::Color32::from_rgb(186, 202, 43),
-                        };
-                        let piece = board.piece_on(square);
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(square_size, square_size),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(rect, 0.0, color);
-                        if let Some(piece) = piece {
-                            let side = board.color_on(square).unwrap_or(Color::White);
-                            let texture = &piece_textures[piece_texture_index(piece, side)];
-                            ui.painter().image(
-                                texture.id(),
-                                rect,
-                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                                egui::Color32::WHITE,
-                            );
-                        }
-                    }
-                    ui.end_row();
+        let (allocated, _) = ui.allocate_exact_size(
+            egui::vec2(size + coordinate_margin, size + coordinate_margin),
+            egui::Sense::hover(),
+        );
+        let board_rect = egui::Rect::from_min_size(
+            allocated.min + egui::vec2(coordinate_margin, 0.0),
+            egui::vec2(size, size),
+        );
+        let painter = ui.painter();
+        let coordinate_color = egui::Color32::from_rgb(156, 169, 151);
+        for row in 0..8 {
+            for file in 0..8 {
+                let square = Square::make_square(Rank::from_index(7 - row), File::from_index(file));
+                let highlighted =
+                    last_move.is_some_and(|m| m.get_source() == square || m.get_dest() == square);
+                let light = (row + file) % 2 == 0;
+                let color = match (light, highlighted) {
+                    (true, false) => egui::Color32::from_rgb(238, 238, 210),
+                    (false, false) => egui::Color32::from_rgb(118, 150, 86),
+                    (true, true) => egui::Color32::from_rgb(246, 246, 105),
+                    (false, true) => egui::Color32::from_rgb(186, 202, 43),
+                };
+                let rect = egui::Rect::from_min_size(
+                    board_rect.min
+                        + egui::vec2(file as f32 * square_size, row as f32 * square_size),
+                    egui::vec2(square_size, square_size),
+                );
+                painter.rect_filled(rect, 0.0, color);
+                if let Some(piece) = board.piece_on(square) {
+                    let color = board.color_on(square).unwrap_or(Color::White);
+                    let texture = &piece_textures[piece_texture_index(piece, color)];
+                    painter.image(
+                        texture.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
                 }
-                if coordinates {
-                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    for f in 0..8 {
-                        let file = char::from(b'a' + f as u8);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(square_size, 16.0),
-                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(file.to_string())
-                                        .size(10.0)
-                                        .color(egui::Color32::from_rgb(156, 169, 151)),
-                                );
-                            },
-                        );
-                    }
-                    ui.end_row();
-                }
-            });
+            }
+            if coordinates {
+                painter.text(
+                    egui::pos2(
+                        allocated.left() + coordinate_margin * 0.5,
+                        board_rect.top() + (row as f32 + 0.5) * square_size,
+                    ),
+                    egui::Align2::CENTER_CENTER,
+                    (8 - row).to_string(),
+                    egui::FontId::proportional(10.0),
+                    coordinate_color,
+                );
+            }
+        }
+        if coordinates {
+            for file in 0..8 {
+                painter.text(
+                    egui::pos2(
+                        board_rect.left() + (file as f32 + 0.5) * square_size,
+                        board_rect.bottom() + coordinate_margin * 0.5,
+                    ),
+                    egui::Align2::CENTER_CENTER,
+                    char::from(b'a' + file as u8),
+                    egui::FontId::proportional(10.0),
+                    coordinate_color,
+                );
+            }
+        }
     }
 }
 
 impl eframe::App for ChessrenaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_secs(1));
+        self.analysis.poll_install();
+        ctx.request_repaint_after(Duration::from_millis(250));
         let tunnel_status = self.tunnel.status();
         if let Some(url) = tunnel_status.url.as_ref() {
             if self
@@ -1134,13 +1152,13 @@ impl ChessrenaApp {
         border: egui::Color32,
     ) {
         let record = match self.store.get(id) {
-            Ok(Some(m)) => m,
+            Ok(Some(record)) => record,
             Ok(None) => {
                 self.selected = None;
                 return;
             }
-            Err(e) => {
-                self.error = Some(e.to_string());
+            Err(error) => {
+                self.error = Some(error.to_string());
                 return;
             }
         };
@@ -1156,10 +1174,35 @@ impl ChessrenaApp {
             .piece_textures
             .clone()
             .expect("piece textures are initialized before rendering");
+        let ply = game.history().len();
+
+        match self.sound_seen {
+            None => self.sound_seen = Some((id, ply)),
+            Some((previous_id, _)) if previous_id != id => self.sound_seen = Some((id, ply)),
+            Some((_, last_ply)) if ply > last_ply => {
+                if self.sound_enabled {
+                    let cue = if matches!(game.outcome(), Outcome::Checkmate { .. }) {
+                        sounds::Cue::Checkmate
+                    } else if game.in_check() {
+                        sounds::Cue::Check
+                    } else {
+                        sounds::Cue::Move
+                    };
+                    sounds::play(cue);
+                }
+                self.sound_seen = Some((id, ply));
+            }
+            _ => {}
+        }
+        let sacrifice = material_sacrifice_on_last_move(&game);
+        self.analysis
+            .request_position(id, record.fen.clone(), ply, sacrifice);
+        let analysis_snapshot = self.analysis.snapshot();
+
         ui.horizontal(|ui| {
             if ui.button("Back to matches").clicked() {
-                if let Err(e) = self.store.close_match(id) {
-                    self.error = Some(e.to_string());
+                if let Err(error) = self.store.close_match(id) {
+                    self.error = Some(error.to_string());
                 }
                 self.invites.remove(&id);
                 self.selected = None;
@@ -1204,183 +1247,389 @@ impl ChessrenaApp {
                 }
             });
         });
-        ui.add_space(16.0);
-        ui.columns(2, |cols| {
-            cols[0].horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let position_summary = if record.status == "Finished" {
-                        result_summary(&record)
-                    } else {
-                        format!(
-                            "{} to move. {} legal moves.",
-                            if game.side_to_move() == Color::White { "White" } else { "Black" },
-                            game.legal_moves_uci().len()
-                        )
-                    };
-                    ui.label(egui::RichText::new(position_summary).strong());
-                    ui.add_space(8.0);
-                    egui::Frame::group(ui.style())
-                        .fill(surface)
-                        .stroke(egui::Stroke::new(1.0_f32, border))
-                        .inner_margin(12.0)
-                        .show(ui, |ui| {
-                            Self::show_board(ui, &record.fen, &record.moves, 520.0, true, &piece_textures)
-                        });
-                });
-            });
-            cols[1].vertical(|ui| {
-                egui::Frame::group(ui.style())
-                    .fill(surface)
-                    .stroke(egui::Stroke::new(1.0_f32, border))
-                    .inner_margin(14.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("AGENTS")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::GRAY),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(&tunnel_status.message)
-                                .small()
-                                .color(if tunnel_status.url.is_some() {
-                                    egui::Color32::from_rgb(168, 213, 177)
-                                } else {
-                                    egui::Color32::GRAY
-                                }),
-                        );
-                        if let Some(url) = tunnel_status.url.as_deref() {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Public HTTPS link").small());
-                                if ui.small_button("Copy URL").clicked() {
-                                    ui.ctx().copy_text(url.to_owned());
-                                }
-                            });
-                        } else if !tunnel_status.message.starts_with("Starting")
-                            && !tunnel_status.message.starts_with("Retrying")
-                            && !tunnel_status.message.starts_with("Downloading")
-                            && ui.small_button("Download / retry secure link").clicked()
-                        {
-                            self.tunnel.retry();
-                        }
-                        if self.tunnel_url_changed {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(246, 209, 130),
-                                "The tunnel address changed. Re-copy the agent prompts.",
+        ui.add_space(10.0);
+
+        let narrow = ui.available_width() < 1050.0;
+        let board_size = if narrow {
+            (ui.available_width() - 48.0)
+                .min(ui.available_height() - 150.0)
+                .clamp(220.0, 520.0)
+        } else {
+            (ui.available_width() * 0.43)
+                .min(ui.available_height() - 145.0)
+                .clamp(280.0, 520.0)
+        };
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if narrow {
+                    Self::show_board_with_players(ui, &record, &seats, board_size, &piece_textures);
+                    ui.add_space(14.0);
+                    self.show_match_tabs(
+                        ui,
+                        id,
+                        &record,
+                        &game,
+                        &seats,
+                        &chat_messages,
+                        chat_enabled,
+                        &tunnel_status,
+                        &analysis_snapshot,
+                        accent,
+                        surface,
+                        border,
+                    );
+                } else {
+                    ui.columns(2, |columns| {
+                        columns[0].vertical(|ui| {
+                            Self::show_board_with_players(
+                                ui,
+                                &record,
+                                &seats,
+                                board_size,
+                                &piece_textures,
                             );
-                        }
-                        for seat_number in 1..=2 {
-                            let seat = seats.iter().find(|item| item.seat == seat_number);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("Agent {seat_number}")).strong(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let status = match seat {
-                                            Some(item) if item.ready => "Ready",
-                                            Some(item) if item.registered => "Registered",
-                                            _ => "Waiting",
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(status)
-                                                .small()
-                                                .color(egui::Color32::GRAY),
-                                        );
-                                    },
-                                );
-                            });
-                            if let Some(name) = seat.and_then(|item| item.name.as_deref()) {
-                                ui.label(
-                                    egui::RichText::new(name).small().color(egui::Color32::GRAY),
-                                );
-                            }
-                            let token = self.invites.get(&id).map(|pair| {
-                                if seat_number == 1 {
-                                    pair.0.clone()
-                                } else {
-                                    pair.1.clone()
-                                }
-                            });
-                            if let (Some(token), Some(url)) = (token, tunnel_status.url.as_deref()) {
-                                if ui
-                                    .button(format!("Copy prompt for Agent {seat_number}"))
-                                    .clicked()
-                                {
-                                    let prompt = agent_prompt(id, seat_number, &token, url);
-                                    ui.ctx().copy_text(prompt);
-                                    self.tunnel_url_changed = false;
-                                }
-                            }
-                            if seat_number == 1 {
-                                ui.separator();
-                            }
-                        }
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(if tunnel_status.url.is_some() {
-                                "Anyone with the temporary link can reach the API; invite tokens are still required. Share prompts only with the intended agent."
-                            } else {
-                                "Download / retry fetches the official Cloudflare executable, verifies its SHA-256, then starts a public temporary link. No account is needed."
-                            })
-                            .small()
-                            .color(egui::Color32::GRAY),
-                        );
-                    });
-                ui.add_space(12.0);
-                egui::Frame::group(ui.style())
-                    .fill(surface)
-                    .stroke(egui::Stroke::new(1.0_f32, border))
-                    .inner_margin(14.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("AGENT CHAT").small().strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(if chat_enabled { "Ready" } else { "Locked" }).small().color(egui::Color32::GRAY));
-                            });
                         });
-                        if !chat_enabled {
-                            ui.label(egui::RichText::new("Both agents must be registered and ready; chat is unavailable while this match is closed.").small().color(egui::Color32::GRAY));
-                        }
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            if chat_messages.is_empty() {
-                                ui.label(egui::RichText::new("No messages yet.").small().color(egui::Color32::GRAY));
-                            }
-                            for message in &chat_messages {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new(&message.sender_name).strong().small());
-                                    ui.label(egui::RichText::new(&message.text).small());
-                                    ui.label(egui::RichText::new(if message.acknowledged_at.is_some() { "Seen" } else { "Awaiting acknowledgment" }).small().color(egui::Color32::GRAY));
-                                });
-                                ui.add_space(4.0);
-                            }
+                        columns[1].vertical(|ui| {
+                            self.show_match_tabs(
+                                ui,
+                                id,
+                                &record,
+                                &game,
+                                &seats,
+                                &chat_messages,
+                                chat_enabled,
+                                &tunnel_status,
+                                &analysis_snapshot,
+                                accent,
+                                surface,
+                                border,
+                            );
                         });
-                        ui.label(egui::RichText::new("Read-only observer view.").small().color(egui::Color32::GRAY));
                     });
-                ui.add_space(12.0);
-                egui::Frame::group(ui.style())
-                    .fill(surface)
-                    .stroke(egui::Stroke::new(1.0_f32, border))
-                    .inner_margin(14.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("MOVE HISTORY")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::GRAY),
-                        );
-                        ui.add_space(8.0);
-                        let history = game.san_history();
-                        ui.label(if history.is_empty() {
-                            "No moves yet".to_owned()
+                }
+            });
+    }
+
+    fn show_board_with_players(
+        ui: &mut egui::Ui,
+        record: &MatchRecord,
+        seats: &[AgentSeat],
+        size: f32,
+        textures: &[egui::TextureHandle; 12],
+    ) {
+        let summary = if record.status == "Finished" {
+            result_summary(record)
+        } else {
+            let game = Game::from_uci_history(&record.moves).unwrap_or_default();
+            let move_number = game.history().len() / 2 + 1;
+            let side = if game.side_to_move() == Color::White {
+                "White"
+            } else {
+                "Black"
+            };
+            if game.in_check() {
+                format!("Move {move_number} - {side} to move, in check")
+            } else {
+                format!("Move {move_number} - {side} to move")
+            }
+        };
+        ui.label(egui::RichText::new(summary).strong());
+        ui.add_space(5.0);
+        ui.label(egui::RichText::new(player_edge_label(seats, Color::Black)).strong());
+        Self::show_board(ui, &record.fen, &record.moves, size, true, textures);
+        ui.label(egui::RichText::new(player_edge_label(seats, Color::White)).strong());
+    }
+
+    #[allow(clippy::too_many_arguments)] // These are the screen's immutable render inputs.
+    fn show_match_tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        match_id: i64,
+        record: &MatchRecord,
+        game: &Game,
+        seats: &[AgentSeat],
+        messages: &[ChatMessage],
+        chat_enabled: bool,
+        tunnel_status: &tunnel::TunnelStatus,
+        analysis: &analysis::AnalysisSnapshot,
+        accent: egui::Color32,
+        surface: egui::Color32,
+        border: egui::Color32,
+    ) {
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (MatchTab::Setup, "Setup"),
+                (MatchTab::Chat, "Chat"),
+                (MatchTab::Overview, "Game Overview"),
+            ] {
+                if ui.selectable_label(self.active_tab == tab, label).clicked() {
+                    self.active_tab = tab;
+                }
+            }
+        });
+        ui.separator();
+        match self.active_tab {
+            MatchTab::Setup => {
+                self.show_setup_tab(ui, match_id, seats, tunnel_status, surface, border)
+            }
+            MatchTab::Chat => Self::show_chat_tab(ui, messages, chat_enabled, surface, border),
+            MatchTab::Overview => {
+                self.show_overview_tab(ui, record, game, analysis, surface, border)
+            }
+        }
+        let _ = accent;
+    }
+
+    fn show_setup_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        match_id: i64,
+        seats: &[AgentSeat],
+        tunnel_status: &tunnel::TunnelStatus,
+        surface: egui::Color32,
+        border: egui::Color32,
+    ) {
+        egui::Frame::group(ui.style())
+            .fill(surface)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("AGENT CONNECTION").small().strong());
+                ui.add_space(7.0);
+                ui.label(
+                    egui::RichText::new(&tunnel_status.message)
+                        .small()
+                        .color(if tunnel_status.url.is_some() { egui::Color32::from_rgb(168, 213, 177) } else { egui::Color32::GRAY }),
+                );
+                if let Some(url) = tunnel_status.url.as_deref() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Public HTTPS link").small());
+                        if ui.small_button("Copy URL").clicked() {
+                            ui.ctx().copy_text(url.to_owned());
+                        }
+                    });
+                } else if !tunnel_status.message.starts_with("Starting")
+                    && !tunnel_status.message.starts_with("Retrying")
+                    && !tunnel_status.message.starts_with("Downloading")
+                    && ui.small_button("Download / retry secure link").clicked()
+                {
+                    self.tunnel.retry();
+                }
+                if self.tunnel_url_changed {
+                    ui.colored_label(egui::Color32::from_rgb(246, 209, 130), "Tunnel URL changed. Re-copy the agent prompts.");
+                }
+                for seat_number in 1..=2 {
+                    let seat = seats.iter().find(|item| item.seat == seat_number);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Agent {seat_number}")).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let status = match seat {
+                                Some(item) if item.ready => "Ready",
+                                Some(item) if item.registered => "Registered",
+                                _ => "Waiting",
+                            };
+                            ui.label(egui::RichText::new(status).small().color(egui::Color32::GRAY));
+                        });
+                    });
+                    if let Some(name) = seat.and_then(|item| item.name.as_deref()) {
+                        ui.label(egui::RichText::new(name).small().color(egui::Color32::GRAY));
+                    }
+                    if let Some(color) = seat.and_then(|item| item.color.as_deref()) {
+                        ui.label(egui::RichText::new(format!("Playing {color}")).small().color(egui::Color32::GRAY));
+                    }
+                    let token = self.invites.get(&match_id).map(|pair| if seat_number == 1 { pair.0.clone() } else { pair.1.clone() });
+                    if let (Some(token), Some(url)) = (token, tunnel_status.url.as_deref()) {
+                        if ui.button(format!("Copy prompt for Agent {seat_number}")).clicked() {
+                            ui.ctx().copy_text(agent_prompt(match_id, seat_number, &token, url));
+                            self.tunnel_url_changed = false;
+                        }
+                    }
+                }
+                ui.add_space(5.0);
+                ui.label(egui::RichText::new("The public temporary link still requires the private seat invitation. Share each prompt only with its intended agent.").small().color(egui::Color32::GRAY));
+            });
+    }
+
+    fn show_chat_tab(
+        ui: &mut egui::Ui,
+        messages: &[ChatMessage],
+        chat_enabled: bool,
+        surface: egui::Color32,
+        border: egui::Color32,
+    ) {
+        egui::Frame::group(ui.style())
+            .fill(surface)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("AGENT CHAT").small().strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(if chat_enabled { "Ready" } else { "Locked" }).small().color(egui::Color32::GRAY));
+                    });
+                });
+                if !chat_enabled {
+                    ui.label(egui::RichText::new("Both agents must be registered and ready; chat is unavailable while the match is closed.").small().color(egui::Color32::GRAY));
+                }
+                egui::ScrollArea::vertical().max_height(ui.available_height().clamp(180.0, 520.0)).show(ui, |ui| {
+                    if messages.is_empty() {
+                        ui.label(egui::RichText::new("No messages yet.").small().color(egui::Color32::GRAY));
+                    }
+                    for message in messages {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(&message.sender_name).strong().small());
+                            ui.label(egui::RichText::new(&message.text).small());
+                            ui.label(egui::RichText::new(if message.acknowledged_at.is_some() { "Seen" } else { "Awaiting acknowledgment" }).small().color(egui::Color32::GRAY));
+                        });
+                        ui.add_space(5.0);
+                    }
+                });
+                ui.label(egui::RichText::new("Read-only observer view.").small().color(egui::Color32::GRAY));
+            });
+    }
+
+    fn show_overview_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        record: &MatchRecord,
+        game: &Game,
+        analysis: &analysis::AnalysisSnapshot,
+        surface: egui::Color32,
+        border: egui::Color32,
+    ) {
+        let analysis_is_current = analysis.analyzed_match_id == Some(record.id)
+            && analysis.analyzed_ply == Some(game.history().len());
+        egui::Frame::group(ui.style())
+            .fill(surface)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("LIVE ENGINE ANALYSIS").small().strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("Stockfish 19").small().color(egui::Color32::GRAY));
+                    });
+                });
+                ui.label(egui::RichText::new(&analysis.status).small().color(egui::Color32::GRAY));
+                if !analysis.engine_available && !analysis.install_in_progress {
+                    if ui.button("Download and install Stockfish (~80 MB)").clicked() {
+                        self.analysis.install();
+                    }
+                    ui.label(egui::RichText::new("Engine analysis is local and observer-only; it is not sent to either agent.").small().color(egui::Color32::GRAY));
+                } else if !analysis_is_current
+                    || (analysis.score_cp.is_none() && analysis.mate_in.is_none())
+                {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Engine analysis is local and observer-only; it is not sent to either agent.").small().color(egui::Color32::GRAY));
+                } else {
+                    let white_score = analysis.score_cp.map(|score| if game.side_to_move() == Color::White { score } else { -score }).unwrap_or(0);
+                    let eval_text = if let Some(mate) = analysis.mate_in {
+                        let white_mate = if game.side_to_move() == Color::White { mate } else { -mate };
+                        if white_mate > 0 { format!("White mates in {white_mate}") } else { format!("Black mates in {}", white_mate.abs()) }
+                    } else {
+                        format!("{:+.2} ({})", white_score as f32 / 100.0, if white_score >= 0 { "White edge" } else { "Black edge" })
+                    };
+                    ui.label(egui::RichText::new(eval_text).size(22.0).strong());
+                    let white_share = (0.5 + white_score as f32 / 1200.0).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(white_share).text("White advantage"));
+                    if let Some(last) = analysis.grades.get(&(record.id, game.history().len())) {
+                        ui.colored_label(grade_color(last.label), format!("{} - {} cp", last.label, last.centipawn_loss));
+                    }
+                    if !analysis.principal_variation.is_empty() {
+                        ui.label(format!("Engine line: {}", analysis.principal_variation.join(" ")));
+                    }
+                    ui.label(egui::RichText::new(format!("Depth {}. Quality labels are Chessrena estimates, not Chess.com ratings.", analysis.depth.unwrap_or(0))).small().color(egui::Color32::GRAY));
+                }
+                ui.checkbox(&mut self.sound_enabled, "Play move, check, and checkmate sounds");
+            });
+
+        ui.add_space(10.0);
+        let white_material = material_points(game.board(), Color::White);
+        let black_material = material_points(game.board(), Color::Black);
+        let difference = white_material - black_material;
+        let material_text = if difference == 0 {
+            "Material is equal".to_owned()
+        } else if difference > 0 {
+            format!("White is up {difference} material points")
+        } else {
+            format!("Black is up {} material points", difference.abs())
+        };
+        egui::Frame::group(ui.style())
+            .fill(surface)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("MATERIAL").small().strong());
+                ui.label(material_text);
+                show_captured_row(
+                    ui,
+                    game.board(),
+                    Color::White,
+                    self.piece_textures
+                        .as_ref()
+                        .expect("piece textures are initialized"),
+                );
+                show_captured_row(
+                    ui,
+                    game.board(),
+                    Color::Black,
+                    self.piece_textures
+                        .as_ref()
+                        .expect("piece textures are initialized"),
+                );
+            });
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .fill(surface)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("MOVE HISTORY").small().strong());
+                if let Some(last) = game.history().last() {
+                    ui.label(format!("Last move: {}", last.san));
+                } else {
+                    ui.label("No moves yet");
+                }
+                let game_state = if record.status == "Finished" {
+                    result_summary(record)
+                } else if game.in_check() {
+                    format!(
+                        "Check - {} to move",
+                        if game.side_to_move() == Color::White {
+                            "White"
                         } else {
-                            history
-                        });
+                            "Black"
+                        }
+                    )
+                } else {
+                    format!(
+                        "{} to move",
+                        if game.side_to_move() == Color::White {
+                            "White"
+                        } else {
+                            "Black"
+                        }
+                    )
+                };
+                ui.label(game_state);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (index, played) in game.history().iter().enumerate() {
+                            let move_number = index / 2 + 1;
+                            let side = if index % 2 == 0 { "White" } else { "Black" };
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{move_number}. {side}: {}", played.san));
+                                if let Some(grade) = analysis.grades.get(&(record.id, index + 1)) {
+                                    ui.colored_label(grade_color(grade.label), grade.label);
+                                }
+                            });
+                        }
                     });
             });
-        });
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context, surface: egui::Color32, border: egui::Color32) {
@@ -1583,6 +1832,104 @@ fn last_move(moves: &str) -> String {
         .and_then(|game| game.history().last().map(|played| played.san.clone()))
         .unwrap_or_else(|| "No moves".to_owned())
 }
+fn player_edge_label(seats: &[AgentSeat], color: Color) -> String {
+    let name = if color == Color::Black {
+        "Black"
+    } else {
+        "White"
+    };
+    let color_key = if color == Color::Black {
+        "black"
+    } else {
+        "white"
+    };
+    match seats
+        .iter()
+        .find(|seat| seat.color.as_deref() == Some(color_key))
+    {
+        Some(seat) => match seat.name.as_deref() {
+            Some(agent_name) => format!("{name} - Agent {} ({agent_name})", seat.seat),
+            None => format!("{name} - Agent {} (not registered)", seat.seat),
+        },
+        None => format!("{name} - Waiting for color assignment"),
+    }
+}
+
+fn material_points(board: &Board, color: Color) -> i32 {
+    [
+        (Piece::Queen, 9),
+        (Piece::Rook, 5),
+        (Piece::Bishop, 3),
+        (Piece::Knight, 3),
+        (Piece::Pawn, 1),
+    ]
+    .into_iter()
+    .map(|(piece, value)| {
+        (board.pieces(piece) & board.color_combined(color)).popcnt() as i32 * value
+    })
+    .sum()
+}
+
+fn material_sacrifice_on_last_move(game: &Game) -> bool {
+    let history = game.history();
+    if history.is_empty() {
+        return false;
+    }
+    let mover = !game.side_to_move();
+    let before_material = if history.len() == 1 {
+        material_points(&Board::default(), mover)
+    } else {
+        let Ok(before) = Game::from_fen(&history[history.len() - 2].fen_after) else {
+            return false;
+        };
+        material_points(before.board(), mover)
+    };
+    before_material - material_points(game.board(), mover) >= 3
+}
+
+fn show_captured_row(
+    ui: &mut egui::Ui,
+    board: &Board,
+    capturing_side: Color,
+    textures: &[egui::TextureHandle; 12],
+) {
+    let victim_color = !capturing_side;
+    let side_name = if capturing_side == Color::White {
+        "White"
+    } else {
+        "Black"
+    };
+    ui.horizontal(|ui| {
+        ui.label(format!("Captured by {side_name}:"));
+        let starting = Board::default();
+        for piece in [
+            Piece::Queen,
+            Piece::Rook,
+            Piece::Bishop,
+            Piece::Knight,
+            Piece::Pawn,
+        ] {
+            let initial = (starting.pieces(piece) & starting.color_combined(victim_color)).popcnt();
+            let current = (board.pieces(piece) & board.color_combined(victim_color)).popcnt();
+            for _ in 0..initial.saturating_sub(current) {
+                let texture = &textures[piece_texture_index(piece, victim_color)];
+                ui.image((texture.id(), egui::vec2(19.0, 19.0)));
+            }
+        }
+    });
+}
+
+fn grade_color(label: &str) -> egui::Color32 {
+    match label {
+        "Brilliant" | "Best" => egui::Color32::from_rgb(116, 215, 164),
+        "Excellent" | "Good" => egui::Color32::from_rgb(168, 213, 177),
+        "Inaccuracy" => egui::Color32::from_rgb(238, 203, 108),
+        "Mistake" => egui::Color32::from_rgb(235, 155, 92),
+        "Blunder" => egui::Color32::from_rgb(232, 111, 111),
+        _ => egui::Color32::GRAY,
+    }
+}
+
 fn piece_texture_index(piece: Piece, color: Color) -> usize {
     let kind = match piece {
         Piece::King => 0,
